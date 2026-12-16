@@ -10,10 +10,10 @@ from core.dispatcher import Dispatcher
 from core.chat_service import ChatService
 from core.operations_loader import OperationsLoader
 
-#from core.adapters.console import ConsoleAdapter
-#from core.adapters.web import WebAdapter
+from core.adapters.console import ConsoleAdapter
+from core.adapters.web import WebAdapter
 from core.adapters.max import MaxAdapter
-#from core.adapters.asterisk import AsteriskAdapter
+from core.adapters.asterisk import AsteriskAdapter
 
 
 logging.basicConfig(
