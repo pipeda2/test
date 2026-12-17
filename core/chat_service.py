@@ -4,6 +4,9 @@
 Принимает IncomingMessage от адаптера, возвращает list[OutgoingMessage].
 Каждое входящее и исходящее сообщение фиксируется в таблице `messages`
 с привязкой к user_id и operation_id.
+
+Если пользователь пишет запрос, не подходящий ни под одну операцию,
+и у него включён ИИ-режим — запрос уходит в Yandex AI Studio.
 """
 import logging
 
@@ -14,10 +17,11 @@ log = logging.getLogger("service")
 
 
 class ChatService:
-    def __init__(self, db, dispatcher, loader=None):
+    def __init__(self, db, dispatcher, loader=None, ai_client=None):
         self.db = db
         self.dispatcher = dispatcher
         self.loader = loader              # OperationsLoader
+        self.ai = ai_client               # AIClient (Yandex) или None
         self.adapters = {}                # source -> adapter
         self.pending_confirm = set()      # user_id-ы, ожидающие "да/нет"
         dispatcher.on_finished = self._on_run_finished
@@ -85,7 +89,11 @@ class ChatService:
             return run["operation_id"]
         # сопоставление с каталогом
         op = self.db.match_operation(stripped)
-        return op["id"] if op else None
+        if op:
+            return op["id"]
+        # fallback: сообщение уйдёт ИИ-ассистенту
+        ai_op = self.db.get_operation_by_code("ai_assistant")
+        return ai_op["id"] if ai_op else None
 
     # ================================================================
     # Онбординг (операция hello)
@@ -113,7 +121,8 @@ class ChatService:
                                    f"Пользователь назвался: {name}")
         self.db.set_user_state(user["id"], "ready")
         reply(f"Приятно познакомиться, {name}!")
-        reply("Могу выполнить: 'сделай отчёт', 'почисти временные', 'статус', 'стоп'.")
+        reply("Могу выполнить: 'сделай отчёт', 'почисти временные', 'статус', 'стоп'. "
+              "Или просто задайте вопрос — ответит ИИ-ассистент.")
 
     # ================================================================
     # Обычный режим
@@ -136,6 +145,17 @@ class ChatService:
             self._status(user, reply)
             return
 
+        # Явное управление ИИ-режимом
+        if t in ("ии", "ассистент", "ai", "assistant"):
+            self.db.set_user_ai_mode(user["id"], True)
+            reply("ИИ-ассистент включён. Задайте вопрос — если не подберётся операция, "
+                  "отвечу как ИИ.")
+            return
+        if t in ("ии стоп", "ии выкл", "ai off", "assistant off"):
+            self.db.set_user_ai_mode(user["id"], False)
+            reply("ИИ-ассистент выключен. Буду подбирать только операции из каталога.")
+            return
+
         if user["role"] == "admin" and text.strip().startswith("!"):
             self._handle_admin(user, text, reply)
             return
@@ -144,15 +164,22 @@ class ChatService:
 
     def _dispatch(self, user, text, reply):
         op = self.db.match_operation(text)
+
         if op is None:
+            # Ни одна операция не подошла — пробуем ИИ-ассистента
+            if self._ai_allowed_for(user):
+                self._handle_ai(user, text, reply)
+                return
             reply("Не удалось определить операцию. Доступно:")
             for o in self.db.list_operations():
                 if not o["interactive"]:
                     reply(f"• {o['name']} (ключи: {o['keywords']})")
             return
+
         if self.dispatcher.is_busy(user["id"]):
             reply("У вас уже выполняется операция. Сначала остановите её ('стоп').")
             return
+
         run_id = self.dispatcher.start(user["id"], op, text)
         reply(f"Запущена операция «{op['name']}» (id={run_id}). Для остановки — 'стоп'.")
 
@@ -183,6 +210,29 @@ class ChatService:
               f"статус={run['status']}, старт={run['started_at']}")
 
     # ================================================================
+    # ИИ-ассистент (Yandex AI Studio)
+    # ================================================================
+    def _ai_allowed_for(self, user) -> bool:
+        """Можно ли этому пользователю отвечать через ИИ-ассистента."""
+        if self.ai is None or not self.ai.enabled:
+            return False
+        return self.db.get_user_ai_mode(user["id"])
+
+    def _handle_ai(self, user, text, reply):
+        """Обработка запроса ИИ-ассистентом. Сообщения уже залогированы в handle()."""
+        ai_op = self.db.get_operation_by_code("ai_assistant")
+        run_id = None
+        if ai_op:
+            run_id = self.db.create_run(user["id"], ai_op["id"], text)
+            self.db.set_run_status(run_id, "running")
+
+        answer = self.ai.ask(user["name"], text)
+
+        if run_id:
+            self.db.set_run_status(run_id, "completed", answer[:500])
+        reply(answer)
+
+    # ================================================================
     # Админ-команды
     # ================================================================
     def _handle_admin(self, user, text, reply):
@@ -194,8 +244,10 @@ class ChatService:
             users = self.db.list_users()
             reply(f"Пользователей: {len(users)}")
             for u in users:
+                ai = "ИИ=вкл" if u["ai_mode"] else "ИИ=выкл"
                 reply(f"#{u['id']} [{u['source']}] {u['external_id']} "
-                      f"(name={u['name'] or '-'}, role={u['role']}, state={u['state']})")
+                      f"(name={u['name'] or '-'}, role={u['role']}, "
+                      f"state={u['state']}, {ai})")
 
         elif cmd == "!запуски":
             runs = self.db.get_active_runs()
@@ -233,6 +285,25 @@ class ChatService:
                 return
             self.db.set_user_role(uid, "admin")
             reply(f"{u['source']}/{u['external_id']} теперь администратор.")
+
+        elif cmd == "!ии":
+            tokens = arg.split()
+            if len(tokens) < 2:
+                reply("Использование: !ии <user_id> <вкл|выкл>")
+                return
+            try:
+                uid = int(tokens[0])
+            except ValueError:
+                reply("user_id должен быть числом.")
+                return
+            mode = tokens[1].lower() in ("вкл", "on", "1", "true")
+            u = self.db.get_user_by_id(uid)
+            if not u:
+                reply(f"Пользователь #{uid} не найден.")
+                return
+            self.db.set_user_ai_mode(uid, mode)
+            reply(f"ИИ-режим для {u['source']}/{u['external_id']}: "
+                  f"{'включён' if mode else 'выключен'}.")
 
         elif cmd == "!история":
             tokens = arg.split()
@@ -277,8 +348,9 @@ class ChatService:
 
         elif cmd == "!помощь":
             reply("!пользователи | !запуски | !остановить <id> | !остановить_все | "
-                  "!админ <user_id> | !история <user_id> [N] | "
-                  "!операции | !перезагрузить_операции | !помощь")
+                  "!админ <user_id> | !ии <user_id> <вкл|выкл> | "
+                  "!история <user_id> [N] | !операции | "
+                  "!перезагрузить_операции | !помощь")
 
         else:
             reply("Неизвестная админ-команда. !помощь")

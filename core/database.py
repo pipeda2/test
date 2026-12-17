@@ -2,7 +2,7 @@
 Обёртка над SQLite.
 
 Схема:
-  users          — пользователи, UNIQUE(source, external_id)
+  users          — пользователи, UNIQUE(source, external_id), поле ai_mode
   operations     — каталог операций (заполняется OperationsLoader)
   operation_runs — журнал запусков операций
   messages       — журнал всех сообщений in/out с user_id и operation_id
@@ -39,6 +39,7 @@ class Database:
                 name        TEXT,
                 role        TEXT NOT NULL DEFAULT 'user',
                 state       TEXT NOT NULL DEFAULT 'new',
+                ai_mode     INTEGER NOT NULL DEFAULT 1,
                 created_at  TEXT NOT NULL,
                 UNIQUE(source, external_id)
             );
@@ -95,18 +96,26 @@ class Database:
                         name TEXT,
                         role TEXT NOT NULL DEFAULT 'user',
                         state TEXT NOT NULL DEFAULT 'new',
+                        ai_mode INTEGER NOT NULL DEFAULT 1,
                         created_at TEXT NOT NULL,
                         UNIQUE(source, external_id)
                     );
-                    INSERT INTO users(id, source, external_id, name, role, state, created_at)
-                        SELECT id, 'max', external_id, name, role, state, created_at
+                    INSERT INTO users(id, source, external_id, name, role, state,
+                                      ai_mode, created_at)
+                        SELECT id, 'max', external_id, name, role, state,
+                               1, created_at
                         FROM users_old;
                     DROP TABLE users_old;
                 """)
+            elif "ai_mode" not in cols:
+                self.conn.execute(
+                    "ALTER TABLE users ADD COLUMN ai_mode INTEGER NOT NULL DEFAULT 1")
+
             cols = [r[1] for r in self.conn.execute("PRAGMA table_info(operation_runs)")]
             if "user_id" not in cols:
                 self.conn.execute(
                     "ALTER TABLE operation_runs ADD COLUMN user_id INTEGER REFERENCES users(id)")
+
             cols = [r[1] for r in self.conn.execute("PRAGMA table_info(operations)")]
             if "interactive" not in cols:
                 self.conn.execute(
@@ -128,8 +137,8 @@ class Database:
     def create_user(self, source, external_id, role="user"):
         with self.lock, self.conn:
             cur = self.conn.execute(
-                "INSERT INTO users(source, external_id, role, state, created_at) "
-                "VALUES (?,?,?, 'new', ?)", (source, external_id, role, _now()))
+                "INSERT INTO users(source, external_id, role, state, ai_mode, created_at) "
+                "VALUES (?,?,?, 'new', 1, ?)", (source, external_id, role, _now()))
             return cur.lastrowid
 
     def get_or_create_user(self, source, external_id, role="user"):
@@ -150,6 +159,17 @@ class Database:
     def set_user_role(self, uid, role):
         with self.lock, self.conn:
             self.conn.execute("UPDATE users SET role=? WHERE id=?", (role, uid))
+
+    def get_user_ai_mode(self, uid) -> bool:
+        with self.lock:
+            row = self.conn.execute(
+                "SELECT ai_mode FROM users WHERE id=?", (uid,)).fetchone()
+            return bool(row["ai_mode"]) if row else True
+
+    def set_user_ai_mode(self, uid, enabled: bool):
+        with self.lock, self.conn:
+            self.conn.execute(
+                "UPDATE users SET ai_mode=? WHERE id=?", (int(bool(enabled)), uid))
 
     def list_users(self):
         with self.lock:
