@@ -1,12 +1,14 @@
 """
 Универсальное ядро чат-бота.
 
-Принимает IncomingMessage от адаптера, возвращает list[OutgoingMessage].
-Каждое входящее и исходящее сообщение фиксируется в таблице `messages`
-с привязкой к user_id и operation_id.
-
-Если пользователь пишет запрос, не подходящий ни под одну операцию,
-и у него включён ИИ-режим — запрос уходит в Yandex AI Studio.
+Ядро НЕ содержит бизнес-логики конкретных операций. Вся логика заявки,
+отчётов и т.д. находится в `operations/*.py`. Здесь только:
+  - онбординг (hello);
+  - базовые команды (стоп, статус, ии);
+  - админ-команды;
+  - маршрутизация ввода в активную операцию через Dispatcher;
+  - fallback на ИИ-агента (Yandex AI Studio);
+  - журналирование всех in/out сообщений.
 """
 import logging
 
@@ -20,26 +22,19 @@ class ChatService:
     def __init__(self, db, dispatcher, loader=None, ai_client=None):
         self.db = db
         self.dispatcher = dispatcher
-        self.loader = loader              # OperationsLoader
-        self.ai = ai_client               # AIClient (Yandex) или None
-        self.adapters = {}                # source -> adapter
-        self.pending_confirm = set()      # user_id-ы, ожидающие "да/нет"
+        self.loader = loader
+        self.ai = ai_client
+        self.adapters = {}
+        self.pending_confirm = set()
         dispatcher.on_finished = self._on_run_finished
 
-    # ================================================================
-    # Регистрация адаптеров
-    # ================================================================
     def register_adapter(self, source, adapter):
         self.adapters[source] = adapter
 
-    # ================================================================
-    # Главная точка входа
-    # ================================================================
     def handle(self, msg: IncomingMessage) -> list[OutgoingMessage]:
         user = self.db.get_or_create_user(msg.source, msg.external_id)
         operation_id = self._determine_operation_id(user, msg.text)
 
-        # входящее логируем ДО обработки — даже если обработка упадёт
         self.db.log_message(
             user_id=user["id"],
             operation_id=operation_id,
@@ -51,8 +46,9 @@ class ChatService:
 
         replies: list[OutgoingMessage] = []
 
-        def reply(text: str):
-            replies.append(OutgoingMessage(msg.source, msg.external_id, text))
+        def reply(text: str, buttons=None):
+            replies.append(OutgoingMessage(msg.source, msg.external_id, text,
+                                           buttons=buttons or []))
             self.db.log_message(
                 user_id=user["id"],
                 operation_id=operation_id,
@@ -71,33 +67,25 @@ class ChatService:
 
         return replies
 
-    # ================================================================
-    # Определение operation_id для сообщения
-    # ================================================================
     def _determine_operation_id(self, user, text):
         stripped = text.strip()
-        # админ-команды — отдельный контекст, operation_id = None
         if stripped.startswith("!"):
             return None
-        # онбординг — операция hello
         if user["state"] in ("new", "pending_name"):
             hello = self.db.get_operation_by_code("hello")
             return hello["id"] if hello else None
-        # активный запуск
-        run = self.db.get_current_run_for_user(user["id"])
-        if run:
-            return run["operation_id"]
-        # сопоставление с каталогом
+
+        active = self.dispatcher.get_active(user["id"])
+        if active:
+            return active["op_row"]["id"]
+
         op = self.db.match_operation(stripped)
         if op:
             return op["id"]
-        # fallback: сообщение уйдёт ИИ-ассистенту
+
         ai_op = self.db.get_operation_by_code("ai_assistant")
         return ai_op["id"] if ai_op else None
 
-    # ================================================================
-    # Онбординг (операция hello)
-    # ================================================================
     def _start_hello(self, user, first_text, reply):
         hello_op = self.db.get_operation_by_code("hello")
         if not hello_op:
@@ -124,12 +112,17 @@ class ChatService:
         reply("Могу выполнить: 'сделай отчёт', 'почисти временные', 'статус', 'стоп'. "
               "Или просто задайте вопрос — ответит ИИ-ассистент.")
 
-    # ================================================================
-    # Обычный режим
-    # ================================================================
     def _handle_ready(self, user, text, reply):
         t = text.lower().strip()
 
+        # 1. Если у пользователя есть активная операция — передаём ввод ей
+        active = self.dispatcher.get_active(user["id"])
+        if active:
+            kind = "callback" if text.startswith("zayavka:") or ":" in text else "text"
+            if self.dispatcher.route_input(user["id"], kind, text):
+                return
+
+        # 2. Подтверждение стоп
         if user["id"] in self.pending_confirm:
             self.pending_confirm.discard(user["id"])
             if t in ("да", "д", "yes", "y", "1"):
@@ -138,6 +131,7 @@ class ChatService:
                 reply("Остановка отменена.")
             return
 
+        # 3. Базовые команды
         if t in ("стоп", "stop"):
             self._ask_stop(user, reply)
             return
@@ -145,28 +139,50 @@ class ChatService:
             self._status(user, reply)
             return
 
-        # Явное управление ИИ-режимом
+        # 4. Управление ИИ
         if t in ("ии", "ассистент", "ai", "assistant"):
             self.db.set_user_ai_mode(user["id"], True)
-            reply("ИИ-ассистент включён. Задайте вопрос — если не подберётся операция, "
-                  "отвечу как ИИ.")
+            reply("ИИ-ассистент включён.")
             return
         if t in ("ии стоп", "ии выкл", "ai off", "assistant off"):
             self.db.set_user_ai_mode(user["id"], False)
-            reply("ИИ-ассистент выключен. Буду подбирать только операции из каталога.")
+            reply("ИИ-ассистент выключен.")
             return
 
+        # 5. Админ-команды
         if user["role"] == "admin" and text.strip().startswith("!"):
             self._handle_admin(user, text, reply)
             return
 
+        # 6. Диспетчеризация новой операции
         self._dispatch(user, text, reply)
+
+    def _make_send_cb(self, user, source):
+        """Создаёт функцию прямой отправки сообщения из потока операции."""
+        adapter = self.adapters.get(source)
+
+        def send_cb(text: str, buttons: list):
+            op_id = None
+            active = self.dispatcher.get_active(user["id"])
+            if active:
+                op_id = active["op_row"]["id"]
+            self.db.log_message(
+                user_id=user["id"],
+                operation_id=op_id,
+                direction="out",
+                source=source,
+                external_id=user["external_id"],
+                text=text,
+            )
+            if adapter:
+                adapter.send(OutgoingMessage(source, user["external_id"], text,
+                                             buttons=buttons or []))
+        return send_cb
 
     def _dispatch(self, user, text, reply):
         op = self.db.match_operation(text)
 
         if op is None:
-            # Ни одна операция не подошла — пробуем ИИ-ассистента
             if self._ai_allowed_for(user):
                 self._handle_ai(user, text, reply)
                 return
@@ -180,7 +196,8 @@ class ChatService:
             reply("У вас уже выполняется операция. Сначала остановите её ('стоп').")
             return
 
-        run_id = self.dispatcher.start(user["id"], op, text)
+        send_cb = self._make_send_cb(user, user["source"])
+        run_id = self.dispatcher.start(user["id"], op, text, send_cb=send_cb)
         reply(f"Запущена операция «{op['name']}» (id={run_id}). Для остановки — 'стоп'.")
 
     def _ask_stop(self, user, reply):
@@ -202,6 +219,11 @@ class ChatService:
         reply(f"Операция остановлена (id={run_id}, статус={run['status']}).")
 
     def _status(self, user, reply):
+        active = self.dispatcher.get_active(user["id"])
+        if active:
+            reply(f"Активная операция: «{active['op_row']['name']}» "
+                  f"(id={active['run_id']})")
+            return
         run = self.db.get_current_run_for_user(user["id"])
         if not run:
             reply("У вас нет активных операций.")
@@ -209,32 +231,46 @@ class ChatService:
         reply(f"«{run['operation_name']}» (id={run['id']}), "
               f"статус={run['status']}, старт={run['started_at']}")
 
-    # ================================================================
-    # ИИ-ассистент (Yandex AI Studio)
-    # ================================================================
     def _ai_allowed_for(self, user) -> bool:
-        """Можно ли этому пользователю отвечать через ИИ-ассистента."""
         if self.ai is None or not self.ai.enabled:
             return False
         return self.db.get_user_ai_mode(user["id"])
 
     def _handle_ai(self, user, text, reply):
-        """Обработка запроса ИИ-ассистентом. Сообщения уже залогированы в handle()."""
-        ai_op = self.db.get_operation_by_code("ai_assistant")
-        run_id = None
-        if ai_op:
-            run_id = self.db.create_run(user["id"], ai_op["id"], text)
-            self.db.set_run_status(run_id, "running")
+        route = self.ai.route(user["name"], text)
+        intent = (route.get("intent") or "none").lower()
+        confidence = float(route.get("confidence") or 0.0)
+        args = route.get("args") or {}
+        agent_reply = (route.get("reply") or "").strip()
 
-        answer = self.ai.ask(user["name"], text)
+        if intent == "off_topic":
+            reply(agent_reply or "Я помогаю только по вопросам подключения интернета и ТВ.")
+            return
 
-        if run_id:
-            self.db.set_run_status(run_id, "completed", answer[:500])
-        reply(answer)
+        if confidence >= 0.6 and intent not in ("none", "off_topic"):
+            op = self.db.get_operation_by_code(intent)
+            if op and not op["interactive"]:
+                if self.dispatcher.is_busy(user["id"]):
+                    reply("У вас уже выполняется операция. Сначала остановите её ('стоп').")
+                    return
+                send_cb = self._make_send_cb(user, user["source"])
+                run_id = self.dispatcher.start(user["id"], op, text,
+                                               params=args, send_cb=send_cb)
+                if agent_reply:
+                    reply(agent_reply)
+                reply(f"Запущена операция «{op['name']}» (id={run_id}). "
+                      f"Для остановки — 'стоп'.")
+                return
+            if op and op["interactive"] and agent_reply:
+                reply(agent_reply)
+                return
 
-    # ================================================================
-    # Админ-команды
-    # ================================================================
+        if agent_reply:
+            reply(agent_reply)
+        else:
+            reply("Уточните, пожалуйста: вы хотите подключить интернет, ТВ "
+                  "или оставить заявку на подключение?")
+
     def _handle_admin(self, user, text, reply):
         parts = text.strip().split(maxsplit=1)
         cmd = parts[0].lower()
@@ -355,9 +391,6 @@ class ChatService:
         else:
             reply("Неизвестная админ-команда. !помощь")
 
-    # ================================================================
-    # Уведомление о завершении операции
-    # ================================================================
     def _on_run_finished(self, run_id, user_id, status, result):
         user = self.db.get_user_by_id(user_id)
         if not user:

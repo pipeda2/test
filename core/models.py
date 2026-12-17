@@ -20,3 +20,4 @@ class OutgoingMessage:
     external_id: str
     text: str
     meta: dict = field(default_factory=dict)
+    buttons: list[dict] = field(default_factory=list)  # [{"text": "...", "payload": "..."}]

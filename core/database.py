@@ -1,11 +1,5 @@
 """
 Обёртка над SQLite.
-
-Схема:
-  users          — пользователи, UNIQUE(source, external_id), поле ai_mode
-  operations     — каталог операций (заполняется OperationsLoader)
-  operation_runs — журнал запусков операций
-  messages       — журнал всех сообщений in/out с user_id и operation_id
 """
 import sqlite3
 import threading
@@ -26,9 +20,6 @@ class Database:
         self._init_schema()
         self._migrate()
 
-    # ================================================================
-    # Схема и миграции
-    # ================================================================
     def _init_schema(self):
         with self.lock, self.conn:
             self.conn.executescript("""
@@ -43,7 +34,6 @@ class Database:
                 created_at  TEXT NOT NULL,
                 UNIQUE(source, external_id)
             );
-
             CREATE TABLE IF NOT EXISTS operations (
                 id          INTEGER PRIMARY KEY AUTOINCREMENT,
                 code        TEXT UNIQUE NOT NULL,
@@ -53,7 +43,6 @@ class Database:
                 keywords    TEXT NOT NULL,
                 interactive INTEGER NOT NULL DEFAULT 0
             );
-
             CREATE TABLE IF NOT EXISTS operation_runs (
                 id              INTEGER PRIMARY KEY AUTOINCREMENT,
                 user_id         INTEGER REFERENCES users(id),
@@ -64,7 +53,6 @@ class Database:
                 started_at      TEXT,
                 finished_at     TEXT
             );
-
             CREATE TABLE IF NOT EXISTS messages (
                 id           INTEGER PRIMARY KEY AUTOINCREMENT,
                 user_id      INTEGER NOT NULL REFERENCES users(id),
@@ -76,14 +64,24 @@ class Database:
                 text         TEXT NOT NULL,
                 created_at   TEXT NOT NULL
             );
-
+            CREATE TABLE IF NOT EXISTS zayavka_data (
+                id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                run_id       INTEGER UNIQUE REFERENCES operation_runs(id),
+                user_id      INTEGER REFERENCES users(id),
+                service      TEXT NOT NULL DEFAULT '',
+                full_name    TEXT NOT NULL DEFAULT '',
+                address      TEXT NOT NULL DEFAULT '',
+                phone        TEXT NOT NULL DEFAULT '',
+                status       TEXT NOT NULL DEFAULT 'service',
+                created_at   TEXT NOT NULL,
+                updated_at   TEXT NOT NULL
+            );
             CREATE INDEX IF NOT EXISTS idx_messages_user      ON messages(user_id, id);
             CREATE INDEX IF NOT EXISTS idx_messages_operation ON messages(operation_id, id);
             CREATE INDEX IF NOT EXISTS idx_messages_run       ON messages(run_id, id);
             """)
 
     def _migrate(self):
-        """Апгрейд старых схем (если база осталась от предыдущих версий)."""
         with self.lock, self.conn:
             cols = [r[1] for r in self.conn.execute("PRAGMA table_info(users)")]
             if "source" not in cols:
@@ -110,20 +108,15 @@ class Database:
             elif "ai_mode" not in cols:
                 self.conn.execute(
                     "ALTER TABLE users ADD COLUMN ai_mode INTEGER NOT NULL DEFAULT 1")
-
             cols = [r[1] for r in self.conn.execute("PRAGMA table_info(operation_runs)")]
             if "user_id" not in cols:
                 self.conn.execute(
                     "ALTER TABLE operation_runs ADD COLUMN user_id INTEGER REFERENCES users(id)")
-
             cols = [r[1] for r in self.conn.execute("PRAGMA table_info(operations)")]
             if "interactive" not in cols:
                 self.conn.execute(
                     "ALTER TABLE operations ADD COLUMN interactive INTEGER NOT NULL DEFAULT 0")
 
-    # ================================================================
-    # Пользователи
-    # ================================================================
     def get_user_by_external(self, source, external_id):
         with self.lock:
             return self.conn.execute(
@@ -175,9 +168,6 @@ class Database:
         with self.lock:
             return self.conn.execute("SELECT * FROM users ORDER BY id").fetchall()
 
-    # ================================================================
-    # Каталог операций
-    # ================================================================
     def upsert_operation(self, code, name, module, class_name, keywords, interactive=0):
         with self.lock, self.conn:
             self.conn.execute("""
@@ -201,8 +191,6 @@ class Database:
                 "SELECT * FROM operations WHERE code=?", (code,)).fetchone()
 
     def match_operation(self, query):
-        """Ищем неинтерактивную операцию: сначала по вхождению ключевого слова,
-        потом по нечёткому совпадению."""
         q = query.lower().strip()
         ops = [o for o in self.list_operations() if not o["interactive"]]
         for op in ops:
@@ -220,9 +208,6 @@ class Database:
                     best_ratio, best_op = ratio, op
         return best_op if best_ratio >= 0.6 else None
 
-    # ================================================================
-    # Запуски операций
-    # ================================================================
     def create_run(self, user_id, operation_id, query):
         with self.lock, self.conn:
             cur = self.conn.execute(
@@ -276,9 +261,6 @@ class Database:
                 ORDER BY r.id
             """).fetchall()
 
-    # ================================================================
-    # Журнал сообщений
-    # ================================================================
     def log_message(self, user_id, operation_id, direction, source,
                     external_id, text, run_id=None):
         with self.lock, self.conn:
@@ -300,3 +282,44 @@ class Database:
             return self.conn.execute("""
                 SELECT * FROM messages WHERE run_id=? ORDER BY id ASC
             """, (run_id,)).fetchall()
+
+    # --- заявки ---
+    def create_zayavka(self, run_id, user_id):
+        with self.lock, self.conn:
+            now = _now()
+            self.conn.execute("""
+                INSERT OR IGNORE INTO zayavka_data(run_id, user_id, status, created_at, updated_at)
+                VALUES (?, ?, 'service', ?, ?)
+            """, (run_id, user_id, now, now))
+            return self.get_zayavka_by_run(run_id)
+
+    def get_zayavka_by_run(self, run_id):
+        with self.lock:
+            return self.conn.execute(
+                "SELECT * FROM zayavka_data WHERE run_id=?", (run_id,)).fetchone()
+
+    def update_zayavka(self, run_id, **fields):
+        allowed = ("service", "full_name", "address", "phone", "status")
+        sets, vals = [], []
+        for k, v in fields.items():
+            if k in allowed:
+                sets.append(f"{k}=?")
+                vals.append(v)
+        if not sets:
+            return
+        sets.append("updated_at=?")
+        vals.append(_now())
+        vals.append(run_id)
+        with self.lock, self.conn:
+            self.conn.execute(
+                f"UPDATE zayavka_data SET {', '.join(sets)} WHERE run_id=?", vals)
+
+    def get_pending_zayavka_for_user(self, user_id):
+        with self.lock:
+            return self.conn.execute("""
+                SELECT z.*, r.status AS run_status
+                FROM zayavka_data z
+                JOIN operation_runs r ON r.id = z.run_id
+                WHERE z.user_id=? AND z.status NOT IN ('confirmed', 'cancelled')
+                ORDER BY z.id DESC LIMIT 1
+            """, (user_id,)).fetchone()
